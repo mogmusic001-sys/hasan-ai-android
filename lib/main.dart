@@ -133,20 +133,56 @@ class _ChatScreenState extends State<ChatScreen> {
     try {
       final client = HttpClient();
       try {
-        final request = await client.postUrl(Uri.parse(apiUrl));
-        request.headers.contentType = ContentType.json;
-        request.add(utf8.encode(jsonEncode({'message': text})));
-        final response = await request.close().timeout(const Duration(seconds: 60));
-        final responseText = await response.transform(utf8.decoder).join();
-        final data = jsonDecode(responseText) as Map<String, dynamic>;
-        if (response.statusCode < 200 || response.statusCode >= 300) {
-          throw Exception(data['error']?.toString() ?? 'HTTP ${response.statusCode}');
+        String? answer;
+        String? lastError;
+        // Retry temporary provider overloads and gateway errors with backoff.
+        for (var attempt = 0; attempt < 3; attempt++) {
+          try {
+            final request = await client.postUrl(Uri.parse(apiUrl));
+            request.headers.contentType = ContentType.json;
+            request.add(utf8.encode(jsonEncode({'message': text})));
+            final response = await request.close().timeout(const Duration(seconds: 60));
+            final responseText = await response.transform(utf8.decoder).join();
+            Map<String, dynamic> data;
+            try {
+              data = jsonDecode(responseText) as Map<String, dynamic>;
+            } catch (_) {
+              throw Exception('AI server returned an invalid response (HTTP ${response.statusCode})');
+            }
+            final serverError = data['error']?.toString() ?? data['message']?.toString() ?? '';
+            final candidate = data['reply']?.toString() ?? '';
+            final temporary = response.statusCode == 429 ||
+                response.statusCode == 500 ||
+                response.statusCode == 502 ||
+                response.statusCode == 503 ||
+                response.statusCode == 504 ||
+                serverError.toLowerCase().contains('high demand') ||
+                serverError.toLowerCase().contains('temporar') ||
+                serverError.toLowerCase().contains('overload');
+            if (response.statusCode >= 200 && response.statusCode < 300 && candidate.isNotEmpty) {
+              answer = candidate;
+              break;
+            }
+            lastError = serverError.isNotEmpty ? serverError : 'HTTP ${response.statusCode}';
+            if (!temporary || attempt == 2) break;
+          } catch (e) {
+            lastError = e.toString();
+            final message = lastError.toLowerCase();
+            final temporary = message.contains('timeout') ||
+                message.contains('socket') ||
+                message.contains('high demand') ||
+                message.contains('temporar') ||
+                message.contains('overload');
+            if (!temporary || attempt == 2) break;
+          }
+          await Future.delayed(Duration(seconds: 2 * (attempt + 1)));
         }
-        final answer = data['reply']?.toString() ?? '';
-        if (answer.isEmpty) throw Exception('Empty response from AI');
+        if (answer == null || answer.isEmpty) {
+          throw Exception(lastError ?? 'AI did not return a reply');
+        }
         if (mounted) {
           setState(() {
-            messages[messages.length - 1] = ChatMessage(text: answer, isUser: false);
+            messages[messages.length - 1] = ChatMessage(text: answer!, isUser: false);
           });
         }
       } finally {
