@@ -34,7 +34,7 @@ jobs:
               '<uses-permission android:name="android.permission.INTERNET"/>',
           ]:
               if permission not in s:
-                  s = s.replace(marker, permission + "\\n    " + marker, 1)
+                  s = s.replace(marker, permission + "\n    " + marker, 1)
           p.write_text(s)
           PY
       - name: Get dependencies
