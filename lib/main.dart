@@ -1,136 +1,203 @@
+import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter_tts/flutter_tts.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:speech_to_text/speech_to_text.dart' as stt;
 
 void main() => runApp(const HasanAiApp());
 
 class HasanAiApp extends StatelessWidget {
   const HasanAiApp({super.key});
-
   @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      debugShowCheckedModeBanner: false,
-      title: 'Hasan AI',
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF236B58)),
-        useMaterial3: true,
-      ),
-      home: const ChatScreen(),
-    );
-  }
+  Widget build(BuildContext context) => MaterialApp(
+    debugShowCheckedModeBanner: false,
+    title: 'Hasan AI',
+    theme: ThemeData(colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF236B58)), useMaterial3: true),
+    home: const ChatScreen(),
+  );
 }
 
 class ChatMessage {
-  ChatMessage(this.text, {required this.isUser});
+  ChatMessage({required this.text, required this.isUser, this.imagePath});
   final String text;
   final bool isUser;
+  final String? imagePath;
+  Map<String, dynamic> toJson() => {'text': text, 'isUser': isUser};
+  factory ChatMessage.fromJson(Map<String, dynamic> json) => ChatMessage(
+    text: json['text'] as String? ?? '',
+    isUser: json['isUser'] as bool? ?? false,
+  );
 }
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key});
-
   @override
   State<ChatScreen> createState() => _ChatScreenState();
 }
 
 class _ChatScreenState extends State<ChatScreen> {
-  final controller = TextEditingController();
-  final messages = <ChatMessage>[
-    ChatMessage('আসসালামু আলাইকুম! আমি Hasan AI। কীভাবে সাহায্য করতে পারি?', isUser: false),
-  ];
-  bool bengali = true;
+  final input = TextEditingController();
+  final scroll = ScrollController();
+  final picker = ImagePicker();
+  final speech = stt.SpeechToText();
+  final tts = FlutterTts();
+  final messages = <ChatMessage>[];
+  bool bengali = true, speechReady = false, listening = false;
+  String? imagePath;
 
-  void send() {
-    final value = controller.text.trim();
-    if (value.isEmpty) return;
+  @override
+  void initState() {
+    super.initState();
+    restoreChat();
+    initSpeech();
+  }
+
+  Future<void> restoreChat() async {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getStringList('hasan_ai_chat') ?? [];
+    if (!mounted) return;
     setState(() {
-      messages.add(ChatMessage(value, isUser: true));
+      messages.addAll(saved.map((s) => ChatMessage.fromJson(jsonDecode(s) as Map<String, dynamic>)));
+      if (messages.isEmpty) {
+        messages.add(ChatMessage(text: 'আসসালামু আলাইকুম! আমি Hasan AI। কীভাবে সাহায্য করতে পারি?', isUser: false));
+      }
+    });
+  }
+
+  Future<void> saveChat() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList('hasan_ai_chat', messages.map((m) => jsonEncode(m.toJson())).toList());
+  }
+
+  Future<void> initSpeech() async {
+    speechReady = await speech.initialize(
+      onStatus: (s) { if (mounted) setState(() => listening = s == 'listening'); },
+      onError: (_) { if (mounted) setState(() => listening = false); },
+    );
+    if (mounted) setState(() {});
+  }
+
+  Future<void> toggleMic() async {
+    if (!speechReady) await initSpeech();
+    if (!speechReady) {
+      notice(bengali ? 'এই ডিভাইসে ভয়েস ইনপুট পাওয়া যাচ্ছে না।' : 'Speech input is unavailable on this device.');
+      return;
+    }
+    if (listening) {
+      await speech.stop();
+    } else {
+      await speech.listen(
+        localeId: bengali ? 'bn_BD' : 'en_US',
+        onResult: (r) {
+          input.text = r.recognizedWords;
+          input.selection = TextSelection.collapsed(offset: input.text.length);
+        },
+      );
+    }
+  }
+
+  Future<void> attachImage() async {
+    final file = await picker.pickImage(source: ImageSource.gallery, imageQuality: 80, maxWidth: 1800);
+    if (file != null && mounted) setState(() => imagePath = file.path);
+  }
+
+  void notice(String text) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+
+  Future<void> send() async {
+    final text = input.text.trim();
+    if (text.isEmpty && imagePath == null) return;
+    setState(() {
+      messages.add(ChatMessage(text: text.isEmpty ? (bengali ? 'ছবি সংযুক্ত' : 'Image attached') : text, isUser: true, imagePath: imagePath));
       messages.add(ChatMessage(
-        bengali
-            ? 'তোমার বার্তাটি পেয়েছি। AI সেবা সংযুক্ত হলে আমি আরও ভালোভাবে উত্তর দিতে পারব।'
-            : 'I received your message. A secure AI service will be connected in a later update.',
+        text: bengali
+          ? 'বার্তাটি পেয়েছি। Hasan AI এখন ডেমো মোডে আছে। আসল AI উত্তর, ছবি বিশ্লেষণ ও ওয়েব সার্চ পরের ধাপে নিরাপদ সার্ভারের মাধ্যমে যুক্ত হবে।'
+          : 'Message received. Hasan AI is in demo mode. Real AI replies, image understanding and web search will be added through a secure server in the next stage.',
         isUser: false,
       ));
-      controller.clear();
+      input.clear();
+      imagePath = null;
     });
+    await saveChat();
+    if (scroll.hasClients) {
+      scroll.animateTo(scroll.position.maxScrollExtent + 200, duration: const Duration(milliseconds: 250), curve: Curves.easeOut);
+    }
+  }
+
+  Future<void> readAloud(String text) async {
+    await tts.setLanguage(bengali ? 'bn-BD' : 'en-US');
+    await tts.speak(text);
+  }
+
+  Future<void> newChat() async {
+    setState(() {
+      messages
+        ..clear()
+        ..add(ChatMessage(text: bengali ? 'নতুন কথোপকথন শুরু হলো। কী জানতে চাও?' : 'New conversation. What would you like to know?', isUser: false));
+    });
+    await saveChat();
   }
 
   @override
   void dispose() {
-    controller.dispose();
+    input.dispose();
+    scroll.dispose();
+    speech.stop();
+    tts.stop();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Row(children: [
-          CircleAvatar(child: Icon(Icons.auto_awesome)),
-          SizedBox(width: 10),
-          Text('Hasan AI', style: TextStyle(fontWeight: FontWeight.bold)),
-        ]),
-        actions: [
-          TextButton(
-            onPressed: () => setState(() => bengali = !bengali),
-            child: Text(bengali ? 'বাংলা' : 'English'),
-          ),
-        ],
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(
+      title: const Row(children: [CircleAvatar(child: Icon(Icons.auto_awesome)), SizedBox(width: 10), Text('Hasan AI')]),
+      actions: [
+        IconButton(onPressed: newChat, tooltip: 'New chat', icon: const Icon(Icons.add_comment_outlined)),
+        TextButton(onPressed: () => setState(() => bengali = !bengali), child: Text(bengali ? 'বাংলা' : 'English')),
+      ],
+    ),
+    body: Column(children: [
+      Container(
+        width: double.infinity, margin: const EdgeInsets.fromLTRB(12, 8, 12, 0), padding: const EdgeInsets.all(9),
+        decoration: BoxDecoration(color: Theme.of(context).colorScheme.secondaryContainer, borderRadius: BorderRadius.circular(12)),
+        child: Text(bengali ? 'ডেমো সংস্করণ • ভয়েস ও ছবি সংযুক্তি পরীক্ষামূলক' : 'Demo version • Voice and image attachment are experimental', textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodySmall),
       ),
-      body: Column(
-        children: [
-          Expanded(
-            child: ListView.builder(
-              padding: const EdgeInsets.all(16),
-              itemCount: messages.length,
-              itemBuilder: (context, index) {
-                final item = messages[index];
-                return Align(
-                  alignment: item.isUser ? Alignment.centerRight : Alignment.centerLeft,
-                  child: Container(
-                    constraints: const BoxConstraints(maxWidth: 310),
-                    margin: const EdgeInsets.symmetric(vertical: 6),
-                    padding: const EdgeInsets.all(13),
-                    decoration: BoxDecoration(
-                      color: item.isUser
-                          ? Theme.of(context).colorScheme.primaryContainer
-                          : Theme.of(context).colorScheme.surfaceContainerHighest,
-                      borderRadius: BorderRadius.circular(18),
-                    ),
-                    child: Text(item.text),
-                  ),
-                );
-              },
-            ),
-          ),
-          SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-              child: Row(children: [
-                Expanded(
-                  child: TextField(
-                    controller: controller,
-                    minLines: 1,
-                    maxLines: 4,
-                    textInputAction: TextInputAction.send,
-                    onSubmitted: (_) => send(),
-                    decoration: InputDecoration(
-                      hintText: bengali ? 'এখানে লিখুন...' : 'Type a message...',
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(24)),
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                IconButton.filled(
-                  onPressed: send,
-                  icon: const Icon(Icons.send_rounded),
-                  tooltip: 'Send',
-                ),
+      Expanded(child: ListView.builder(
+        controller: scroll, padding: const EdgeInsets.all(16), itemCount: messages.length,
+        itemBuilder: (context, i) {
+          final m = messages[i];
+          return Align(
+            alignment: m.isUser ? Alignment.centerRight : Alignment.centerLeft,
+            child: Container(
+              constraints: const BoxConstraints(maxWidth: 320), margin: const EdgeInsets.symmetric(vertical: 6), padding: const EdgeInsets.all(13),
+              decoration: BoxDecoration(color: m.isUser ? Theme.of(context).colorScheme.primaryContainer : Theme.of(context).colorScheme.surfaceContainerHighest, borderRadius: BorderRadius.circular(18)),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                if (m.imagePath != null && File(m.imagePath!).existsSync())
+                  ClipRRect(borderRadius: BorderRadius.circular(10), child: Image.file(File(m.imagePath!), height: 170, fit: BoxFit.cover)),
+                Text(m.text),
+                if (!m.isUser) Align(alignment: Alignment.centerRight, child: IconButton(visualDensity: VisualDensity.compact, onPressed: () => readAloud(m.text), icon: const Icon(Icons.volume_up_outlined))),
               ]),
             ),
-          ),
-        ],
-      ),
-    );
-  }
+          );
+        },
+      )),
+      if (imagePath != null)
+        Padding(padding: const EdgeInsets.fromLTRB(12, 0, 12, 6), child: Row(children: [
+          ClipRRect(borderRadius: BorderRadius.circular(8), child: Image.file(File(imagePath!), width: 58, height: 58, fit: BoxFit.cover)),
+          const SizedBox(width: 8), Expanded(child: Text(bengali ? 'ছবি সংযুক্ত হয়েছে' : 'Image attached')),
+          IconButton(onPressed: () => setState(() => imagePath = null), icon: const Icon(Icons.close)),
+        ])),
+      SafeArea(child: Padding(padding: const EdgeInsets.fromLTRB(6, 5, 8, 10), child: Row(children: [
+        IconButton(onPressed: attachImage, tooltip: 'Attach image', icon: const Icon(Icons.image_outlined)),
+        IconButton(onPressed: toggleMic, tooltip: 'Voice input', color: listening ? Colors.red : null, icon: Icon(listening ? Icons.mic : Icons.mic_none)),
+        Expanded(child: TextField(
+          controller: input, minLines: 1, maxLines: 4, textInputAction: TextInputAction.send, onSubmitted: (_) => send(),
+          decoration: InputDecoration(hintText: bengali ? 'এখানে লিখুন...' : 'Type a message...', border: OutlineInputBorder(borderRadius: BorderRadius.circular(24)), contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12)),
+        )),
+        const SizedBox(width: 6),
+        IconButton.filled(onPressed: send, icon: const Icon(Icons.send_rounded)),
+      ]))),
+    ]),
+  );
 }
