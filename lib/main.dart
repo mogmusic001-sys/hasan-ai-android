@@ -44,7 +44,8 @@ class _ChatScreenState extends State<ChatScreen> {
   final speech = stt.SpeechToText();
   final tts = FlutterTts();
   final messages = <ChatMessage>[];
-  bool bengali = true, speechReady = false, listening = false;
+  bool bengali = true, speechReady = false, listening = false, sending = false;
+  static const String apiUrl = 'https://hasan-ai-api.mogmusic001.workers.dev';
   String? imagePath;
 
   @override
@@ -107,21 +108,65 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> send() async {
     final text = input.text.trim();
-    if (text.isEmpty && imagePath == null) return;
+    if (sending || (text.isEmpty && imagePath == null)) return;
+
+    if (text.isEmpty && imagePath != null) {
+      notice(bengali
+        ? 'ছবি সংযুক্ত হয়েছে, তবে ছবি বিশ্লেষণ এখনো যুক্ত হয়নি। ছবির বিষয়ে প্রশ্ন লিখে পাঠাও।'
+        : 'Image is attached, but image analysis is not connected yet. Please include a text question.');
+      return;
+    }
+
+    final attachedPath = imagePath;
     setState(() {
-      messages.add(ChatMessage(text: text.isEmpty ? (bengali ? 'ছবি সংযুক্ত' : 'Image attached') : text, isUser: true, imagePath: imagePath));
+      messages.add(ChatMessage(text: text, isUser: true, imagePath: attachedPath));
       messages.add(ChatMessage(
-        text: bengali
-          ? 'বার্তাটি পেয়েছি। Hasan AI এখন ডেমো মোডে আছে। আসল AI উত্তর, ছবি বিশ্লেষণ ও ওয়েব সার্চ পরের ধাপে নিরাপদ সার্ভারের মাধ্যমে যুক্ত হবে।'
-          : 'Message received. Hasan AI is in demo mode. Real AI replies, image understanding and web search will be added through a secure server in the next stage.',
+        text: bengali ? 'উত্তর তৈরি হচ্ছে…' : 'Thinking…',
         isUser: false,
       ));
       input.clear();
       imagePath = null;
+      sending = true;
     });
     await saveChat();
-    if (scroll.hasClients) {
-      scroll.animateTo(scroll.position.maxScrollExtent + 200, duration: const Duration(milliseconds: 250), curve: Curves.easeOut);
+
+    try {
+      final client = HttpClient();
+      try {
+        final request = await client.postUrl(Uri.parse(apiUrl));
+        request.headers.contentType = ContentType.json;
+        request.add(utf8.encode(jsonEncode({'message': text})));
+        final response = await request.close().timeout(const Duration(seconds: 60));
+        final responseText = await response.transform(utf8.decoder).join();
+        final data = jsonDecode(responseText) as Map<String, dynamic>;
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          throw Exception(data['error']?.toString() ?? 'HTTP ${response.statusCode}');
+        }
+        final answer = data['reply']?.toString() ?? '';
+        if (answer.isEmpty) throw Exception('Empty response from AI');
+        if (mounted) {
+          setState(() {
+            messages[messages.length - 1] = ChatMessage(text: answer, isUser: false);
+          });
+        }
+      } finally {
+        client.close(force: true);
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          messages[messages.length - 1] = ChatMessage(
+            text: (bengali ? 'দুঃখিত, AI সার্ভারে সমস্যা হয়েছে: ' : 'AI server error: ') + e.toString(),
+            isUser: false,
+          );
+        });
+      }
+    } finally {
+      if (mounted) setState(() => sending = false);
+      await saveChat();
+      if (scroll.hasClients) {
+        scroll.animateTo(scroll.position.maxScrollExtent + 240, duration: const Duration(milliseconds: 250), curve: Curves.easeOut);
+      }
     }
   }
 
@@ -161,7 +206,7 @@ class _ChatScreenState extends State<ChatScreen> {
       Container(
         width: double.infinity, margin: const EdgeInsets.fromLTRB(12, 8, 12, 0), padding: const EdgeInsets.all(9),
         decoration: BoxDecoration(color: Theme.of(context).colorScheme.secondaryContainer, borderRadius: BorderRadius.circular(12)),
-        child: Text(bengali ? 'ডেমো সংস্করণ • ভয়েস ও ছবি সংযুক্তি পরীক্ষামূলক' : 'Demo version • Voice and image attachment are experimental', textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodySmall),
+        child: Text(bengali ? 'Gemini AI সংযুক্ত • ছবি বিশ্লেষণ পরের ধাপে' : 'Gemini AI connected • Image analysis coming next', textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodySmall),
       ),
       Expanded(child: ListView.builder(
         controller: scroll, padding: const EdgeInsets.all(16), itemCount: messages.length,
